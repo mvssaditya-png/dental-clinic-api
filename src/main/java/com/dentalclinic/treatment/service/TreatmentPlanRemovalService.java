@@ -46,6 +46,7 @@ public class TreatmentPlanRemovalService {
             with children as (select id from treatment_plan_item where treatment_plan_id=?)
             select exists(
                 select 1 from invoice where treatment_plan_id=?
+                union all select 1 from performed_procedure where treatment_plan_item_id in (select id from children)
                 union all select 1 from invoice_item where treatment_plan_item_id in (select id from children)
                 union all select 1 from patient_material_usage where treatment_plan_item_id in (select id from children)
                 union all select 1 from patient_consent where treatment_plan_id=? or treatment_plan_item_id in (select id from children)
