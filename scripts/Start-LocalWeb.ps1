@@ -1,9 +1,11 @@
 # Run in your own interactive PowerShell terminal. Never redirect/transcribe this session.
 [CmdletBinding()]
-param([switch]$LocalOtpConsole)
+param([switch]$LocalOtpConsole, [string]$JarPath)
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path $PSScriptRoot -Parent
-$jar = Join-Path $repo 'target/dental-clinic-api-0.0.1-SNAPSHOT.jar'
+$jar = if ($JarPath) {
+    if ([IO.Path]::IsPathRooted($JarPath)) { $JarPath } else { Join-Path $repo $JarPath }
+} else { Join-Path $repo 'target/dental-clinic-api-0.0.1-SNAPSHOT.jar' }
 if (!(Test-Path -LiteralPath $jar)) { throw 'Build first: .\mvnw.cmd -DskipTests package' }
 if (Get-NetTCPConnection -LocalPort 8080 -State Listen -ErrorAction SilentlyContinue) {
     throw 'Port 8080 is occupied. Stop the existing backend in its IDE/terminal, then retry.'

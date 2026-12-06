@@ -46,10 +46,12 @@ public class CreateDoctorRequest {
     private String designation;
 
     @Min(0)
+    @Max(100)
     private Integer experienceYears;
 
     @DecimalMin(value = "0.0", inclusive = true)
     private BigDecimal consultationFee;
 
+    @Size(max=2000)
     private String bio;
 }

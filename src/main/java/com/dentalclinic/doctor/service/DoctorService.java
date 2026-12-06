@@ -34,6 +34,7 @@ public class DoctorService {
     private final RoleRepository roleRepository;
     private final UserRoleRepository userRoleRepository;
     private final ClinicRepository clinicRepository;
+    private final org.springframework.jdbc.core.JdbcTemplate jdbc;
 
     @Transactional
     public DoctorResponse createDoctor(
@@ -48,17 +49,17 @@ public class DoctorService {
                 request.getClinicId()
         );
 
-        String phone = request.getPhone().trim();
-
-        if (appUserRepository.existsByClinicIdAndPhone(
-                clinic.getId(),
-                phone
-        )) {
-            throw new IllegalArgumentException(
-                    "A user with this phone number already exists in this clinic"
-            );
+        String phone = request.getPhone();
+        if(phone==null||!phone.matches("^[6-9][0-9]{9}$")) throw new com.dentalclinic.casesheet.service.EntryException(400,"Enter a valid 10-digit mobile number");
+        jdbc.update("insert into doctor_phone_identity_guard(phone) values (?) on conflict do nothing",phone);
+        jdbc.queryForObject("select phone from doctor_phone_identity_guard where phone=? for update",String.class,phone);
+        var existing=jdbc.queryForList("select id from app_user where phone=?",UUID.class,phone);
+        AppUser reuse=null;
+        if(!existing.isEmpty()) {
+            if(existing.size()!=1) throw identityConflict();
+            reuse=appUserRepository.findById(existing.get(0)).orElseThrow();
+            if(reuse.getClinic()==null||!clinic.getId().equals(reuse.getClinic().getId())||reuse.getStatus()!=UserStatus.ACTIVE||doctorProfileRepository.findByUserId(reuse.getId()).isPresent()||!Boolean.TRUE.equals(jdbc.queryForObject("select exists(select 1 from user_role ur join role r on r.id=ur.role_id where ur.user_id=? and r.role_code='DOCTOR')",Boolean.class,reuse.getId()))) throw identityConflict();
         }
-
         String registrationNumber =
                 normalizeNullable(
                         request.getRegistrationNumber()
@@ -79,7 +80,9 @@ public class DoctorService {
         /*
          * 1. Create login/account
          */
-        AppUser user = AppUser.builder()
+        AppUser user = reuse;
+        if(user==null){
+        user = AppUser.builder()
                 .clinic(clinic)
                 .firstName(request.getFirstName().trim())
                 .lastName(
@@ -122,6 +125,7 @@ public class DoctorService {
                         .build();
 
         userRoleRepository.save(userRole);
+        }
 
         /*
          * 3. Create professional doctor profile
@@ -170,7 +174,9 @@ public class DoctorService {
     }
 
     private Clinic resolveClinic(AppUser currentUser, java.util.UUID requestedClinicId) {
-        return tenantClinicResolver.resolve(currentUser, requestedClinicId, "clinicId is required for platform users");
+        var clinic=tenantClinicResolver.resolve(currentUser, requestedClinicId, "clinicId is required for platform users");
+        if(requestedClinicId!=null&&!requestedClinicId.equals(clinic.getId())) throw new com.dentalclinic.casesheet.service.EntryException(404,"Clinic not found");
+        return clinic;
     }
 
     private DoctorResponse mapToResponse(
@@ -213,6 +219,7 @@ public class DoctorService {
                 .build();
     }
 
+    private com.dentalclinic.casesheet.service.EntryException identityConflict(){return new com.dentalclinic.casesheet.service.EntryException(409,"This account cannot be added as a doctor. Check the details or contact an administrator.");}
     private String normalizeNullable(
             String value
     ) {

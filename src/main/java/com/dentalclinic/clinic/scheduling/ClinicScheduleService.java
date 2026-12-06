@@ -1,0 +1,32 @@
+package com.dentalclinic.clinic.scheduling;
+import static com.dentalclinic.clinic.scheduling.ScheduleContracts.*;
+import com.dentalclinic.clinic.service.TenantClinicResolver;
+import com.dentalclinic.clinic.entity.Clinic;
+import com.dentalclinic.security.util.SecurityUtils;
+import com.dentalclinic.casesheet.service.CaseSheetEntryService;
+import com.dentalclinic.casesheet.service.EntryException;
+import lombok.RequiredArgsConstructor;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+import tools.jackson.databind.ObjectMapper;
+import java.time.*;
+import java.util.*;
+@Service @RequiredArgsConstructor
+public class ClinicScheduleService {
+ private final JdbcTemplate jdbc; private final TenantClinicResolver resolver; private final ObjectMapper mapper;
+ private Clinic clinic(UUID id,boolean lock){var c=resolver.resolve(SecurityUtils.getCurrentUser(),id,"Select a clinic");if(!c.getId().equals(id))throw new EntryException(404,"Clinic not found");if(lock)jdbc.queryForObject("select id from clinic where id=? for update",UUID.class,id);return Clinic.builder().id(id).timezone(jdbc.queryForObject("select timezone from clinic where id=?",String.class,id)).build();}
+ private Weekly read(Clinic c){var rows=jdbc.queryForList("select version,days::text from clinic_weekly_schedule where clinic_id=?",c.getId());if(rows.isEmpty())return new Weekly(c.getId(),c.getTimezone(),false,0,List.of());var r=rows.get(0);return new Weekly(c.getId(),c.getTimezone(),true,((Number)r.get("version")).longValue(),Arrays.asList(mapper.readValue((String)r.get("days"),Day[].class)));}
+ @Transactional(readOnly=true) public Weekly get(UUID id){return read(clinic(id,false));}
+ @Transactional public Weekly save(UUID id,String match,WeeklyInput input){long expected=CaseSheetEntryService.version(match);var c=clinic(id,true);var old=read(c);if(old.version()!=expected)throw new EntryException(412,"Working hours changed; reload and review");var days=ScheduleValidation.weekly(input,old.days());UUID actor=SecurityUtils.getCurrentUserId();String json=mapper.writeValueAsString(days);if(!old.configured())jdbc.update("insert into clinic_weekly_schedule(clinic_id,version,days,created_by,updated_by) values (?,1,?::jsonb,?,?)",id,json,actor,actor);else jdbc.update("update clinic_weekly_schedule set days=?::jsonb,version=version+1,updated_at=CURRENT_TIMESTAMP,updated_by=? where clinic_id=?",json,actor,id);return read(c);}
+ private List<Closure> rows(String suffix,Object...args){return jdbc.query("select * from clinic_closure "+suffix,(r,n)->new Closure(r.getObject("id",UUID.class),r.getObject("clinic_id",UUID.class),r.getObject("closure_date",LocalDate.class),r.getString("name"),r.getBoolean("full_day"),r.getObject("start_time",LocalTime.class),r.getObject("end_time",LocalTime.class),r.getLong("version"),r.getBoolean("removed")),args);}
+ private Closure record(UUID clinic,UUID id){var r=rows("where clinic_id=? and id=?",clinic,id);if(r.isEmpty())throw new EntryException(404,"Closure not found");return r.get(0);}
+ @Transactional(readOnly=true) public Closure getClosure(UUID clinic,UUID id){clinic(clinic,false);return record(clinic,id);}
+ @Transactional(readOnly=true) public ClosurePage list(UUID id,LocalDate from,LocalDate to,int page,int size){clinic(id,false);if(page<0||size<1||size>100||from!=null&&to!=null&&from.isAfter(to))throw new EntryException(400,"Invalid dates or pagination");String where="where clinic_id=? and not removed";var args=new ArrayList<Object>();args.add(id);if(from!=null){where+=" and closure_date>=?";args.add(from);}if(to!=null){where+=" and closure_date<=?";args.add(to);}long total=jdbc.queryForObject("select count(*) from clinic_closure "+where,Long.class,args.toArray());args.add(size);args.add((long)page*size);return new ClosurePage(rows(where+" order by closure_date,id limit ? offset ?",args.toArray()),page,size,total,(int)((total+size-1)/size));}
+ private void future(Clinic c,LocalDate date){if(!date.isAfter(LocalDate.now(ZoneId.of(c.getTimezone()==null?"Asia/Kolkata":c.getTimezone()))))throw new EntryException(409,"Only future closures may be changed");}
+ @Transactional public Closure write(UUID id,UUID closureId,String match,ClosureInput input,boolean create){ScheduleValidation.closure(input);var c=clinic(id,true);future(c,input.date());if(create){if(input.id()==null)throw new EntryException(400,"A stable request ID is required");closureId=input.id();if(Boolean.TRUE.equals(jdbc.queryForObject("select exists(select 1 from clinic_closure where id=?)",Boolean.class,closureId)))throw new EntryException(409,"Request already exists; check latest state");}else{long version=CaseSheetEntryService.version(match);var old=record(id,closureId);if(old.version()!=version)throw new EntryException(412,"Closure changed; reload and review");if(old.removed())throw new EntryException(409,"Closure was removed");future(c,old.date());}
+  for(var other:rows("where clinic_id=? and closure_date=? and not removed",id,input.date()))if(!other.id().equals(closureId)&&(other.fullDay()||input.fullDay()||input.start().isBefore(other.end())&&input.end().isAfter(other.start())))throw new EntryException(409,"Closure overlaps an existing entry");
+  UUID actor=SecurityUtils.getCurrentUserId();if(create)jdbc.update("insert into clinic_closure(id,clinic_id,closure_date,name,full_day,start_time,end_time,created_by,updated_by) values (?,?,?,?,?,?,?,?,?)",closureId,id,input.date(),input.name().trim(),input.fullDay(),input.start(),input.end(),actor,actor);else jdbc.update("update clinic_closure set closure_date=?,name=?,full_day=?,start_time=?,end_time=?,version=version+1,updated_at=CURRENT_TIMESTAMP,updated_by=? where id=? and clinic_id=?",input.date(),input.name().trim(),input.fullDay(),input.start(),input.end(),actor,closureId,id);return record(id,closureId);
+ }
+ @Transactional public Closure remove(UUID id,UUID closureId,String match){long expected=CaseSheetEntryService.version(match);var c=clinic(id,true);var old=record(id,closureId);if(old.version()!=expected)throw new EntryException(412,"Closure changed; reload and review");if(old.removed())throw new EntryException(409,"Closure was removed");future(c,old.date());jdbc.update("update clinic_closure set removed=true,version=version+1,updated_at=CURRENT_TIMESTAMP,updated_by=? where id=? and clinic_id=?",SecurityUtils.getCurrentUserId(),closureId,id);return record(id,closureId);}
+}

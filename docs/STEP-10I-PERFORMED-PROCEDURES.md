@@ -1,71 +1,99 @@
-# Step 10I - Performed Procedures
+﻿# Step 10I — Performed Procedures: Clinical Recording
 
-## Status: architecture inspection; implementation pending correction policy
+## Implementation and scope
 
-Inspected on 23 November 2026. Both repositories were clean at the start. No application, migration, permission, database or frontend changes have been made for this step. This document records findings before implementation; proposed contracts below are not implemented APIs.
+Verification resumed on 6 December 2026. Existing implementation was preserved. Backend implementation was already committed as `2fa4caa`; this verification adds security regression tests and replaces the earlier proposal document. Frontend integration remains in the working tree.
 
-## Existing architecture
+Performed procedures are separate clinical records, not planned items or billing records. No prices, invoices, payments, automatic plan progression, automatic consultation completion, or permission grants were added.
 
-- `treatment/entity/ProcedureMaster.java` is the existing clinic-scoped catalogue. It has stable ID/code, name, description, default notes and active status. It has no tooth-required classification. Catalogue pricing must not enter performed-procedure storage or validation.
-- `treatment/entity/TreatmentPlanItem.java` records planned work and price/name snapshots. Its status is not evidence of a separately recorded performed procedure. No performed-procedure entity, table or controller currently exists.
-- Consultation already supplies authoritative clinic, patient, appointment and doctor relationships. A new performed record can reference the consultation and derive its patient/clinic rather than trusting submitted identities. A nullable plan-item reference supports work without any plan.
-- `ConsultationLifecycleGuard` provides database-backed consultation locks. `ConsultationService.updateStatus` takes Case Sheet then Consultation locks. New writers must not acquire those locks in reverse order or silently reopen terminal consultations.
-- Case Sheet entry mutations currently require an active consultation and DRAFT Case Sheet. There is no existing entered-in-error exception after consultation closure.
-- Case Sheet finalization and consultation completion do not require performed procedures. Keep these rules unchanged, including the finalization-time treatment-decision evidence from Step 10H.5.
-- `RemovalReasonValidator` provides existing Unicode-aware, 1,000-code-point reason validation. Quoted If-Match handling already distinguishes 428 missing, 400 malformed and 412 stale versions.
-- Treatment Plan/item soft-removal services explicitly enumerate protected downstream tables. New performed references must be considered in these checks under the same parent locks; foreign keys alone do not prevent soft removal.
-- Existing clinic timezone configuration defaults to Asia/Kolkata. Performed date/time must be represented and validated as clinic-local clinical time without browser UTC date shifts.
+The approved policy permits authorized, reasoned COMPLETED → ENTERED_IN_ERROR correction after consultation completion or cancellation. It preserves original clinical content and never reopens the encounter. Ordinary creation, draft editing and procedure completion require STARTED or IN_PROGRESS consultation status. DRAFT records left in closed encounters remain read-only.
 
-## Proposed narrow implementation
+## API contract
 
-### Data and lifecycle
+Base: `/api/consultations/{consultationId}/performed-procedures`; every endpoint accepts effective `clinicId` query context. Platform users require explicit clinic context.
 
-Next available migration is V27 (latest existing migration: V26).
+| Method/path | Behavior |
+| --- | --- |
+| GET base | Page, default page=0,size=20; maximum size=100 |
+| GET /{id} | Authoritative record |
+| POST base | Explicit DRAFT creation; 201 with saved record |
+| PUT /{id} | Replace editable draft values; saved record response |
+| POST /{id}/complete | Explicit completion; no request body |
+| POST /{id}/entered-in-error | Correction body `{ "reason": "..." }` |
 
-Create a separate clinic-scoped performed-procedure table and immutable audit events. Persist consultation/patient/clinic, catalogue reference and immutable name/code snapshot, optional plan-item reference, tooth/area, performed date/time, treating doctor, notes, DRAFT/COMPLETED/ENTERED_IN_ERROR status, actor/timestamps and version. No prices or billing fields.
+Draft body: `id` (stable client-generated UUID for creation/reconciliation), `procedureId`, nullable `treatmentPlanItemId`, `anatomicalScope` (TEETH/AREA/WHOLE_MOUTH), nullable `anatomicalSite`, nullable clinic-local `performedAt`, nullable `clinicalNotes`. Procedure identity and plan linkage cannot be replaced during editing. Clinic, patient, treating doctor and recording actor are not client-controlled.
 
-Create DRAFT explicitly; edit DRAFT with quoted If-Match; complete only through an explicit confirmed transition with actual performed time. Completed clinical values remain immutable. Entered-in-error retains the original record and appends actor/time/reason evidence. No physical deletion or automatic plan/item status changes.
+Saved mutations require a quoted numeric `If-Match`, e.g. `"0"`. Missing: 428; malformed: 400; stale: 412. Invalid fields: 400; ineligible lifecycle/link or duplicate creation ID: 409. Missing/scoped-out records: 404. Existing authentication/authorization errors apply. All successful saved mutations increment version and return the record.
 
-Use the current catalogue, including unpriced procedures. Require an explicit anatomical scope: tooth/teeth with validated identifiers, an anatomical area, or a clearly selected whole-mouth/non-tooth scope. Do not guess clinical applicability from catalogue names. Catalogue renames must not change saved snapshots.
+Rows contain id, clinicId, patientId, consultationId, procedureId, procedureName, procedureCode, treatmentPlanItemId, anatomicalScope, anatomicalSite, performedAt, doctorId, doctorName, clinicalNotes, status, version, createdAt, updatedAt, errorReason and errorAt. List envelopes contain content, page, size, totalElements and totalPages. Sorting is createdAt DESC, id DESC; result and count queries are clinic/consultation scoped. Doctor display names use a joined query.
 
-### Authorization and identity
+## Authorization and validation
 
-Reuse existing runtime authorities, not role names or new grants. Proposed read gate: CONSULTATION_VIEW plus CASE_SHEET_VIEW. Proposed write gate: CONSULTATION_MANAGE plus CASE_SHEET_EDIT. Catalogue browsing separately requires PROCEDURE_VIEW; linked-plan selection requires TREATMENT_PLAN_VIEW. Seeded RECEPTIONIST/ATTENDER do not have the proposed write combination.
+- Read: CONSULTATION_VIEW and CASE_SHEET_VIEW.
+- All writes: both read permissions plus CONSULTATION_MANAGE and CASE_SHEET_EDIT.
+- Creation also requires PROCEDURE_VIEW; a linked creation additionally requires TREATMENT_PLAN_VIEW.
+- No role-name bypass, permission grant or authentication change.
+- TenantClinicResolver supplies effective clinic. Consultation lookup is clinic scoped, and patient/doctor derive from that consultation. Treating doctor must be active and belong to the clinic at creation; it is displayed read-only, separately from the recording actor.
+- Catalogue procedure must be active and clinic scoped. Name/code are saved snapshots; catalogue renaming does not rewrite prior performed records. Unpriced catalogue procedures are supported.
+- Optional plan item must match the clinic, patient and procedure; neither parent nor item may be removed/cancelled, and parent cannot be DECLINED. A same-patient plan from an earlier encounter may be linked. Linkage does not advance plan or item status.
+- Explicit anatomical selection is required in the UI. Teeth support unique permanent and primary FDI identifiers; area requires text. Notes maximum 10,000 Java characters; area maximum 255. Actual performed time must not be future and is mandatory for completion.
+- Correction reason is mandatory, maximum 1,000 Unicode code points, using existing backend control-character validation.
 
-Resolve clinic through TenantClinicResolver. Server derives the recording actor. Use the consultation's verified treating doctor for the initial narrow workflow, displaying that identity read-only; do not confuse recording staff with treating clinician. Supporting a different treating clinician would need explicit clinic-valid selection and authorization rules.
+## Transactions, concurrency and history
 
-### Proposed API family
+All writes lock the authoritative consultation row before lifecycle/version checks. Linked creation then locks the treatment-plan parent before checking eligibility and inserting the reference. No Case Sheet lock is acquired after the consultation lock; this avoids reversing the existing Case Sheet → Consultation order. Treatment Plan/item removal protection now includes performed references under existing plan locks. Completed and entered-in-error references remain protected.
 
-- GET/POST `/api/consultations/{consultationId}/performed-procedures`
-- GET/PUT `/api/consultations/{consultationId}/performed-procedures/{id}`
-- POST `.../{id}/complete`
-- POST `.../{id}/entered-in-error`
+Migration **V27__performed_procedures.sql** is additive: performed_procedure, performed_procedure_audit, foreign keys, status/site/time constraints, consultation pagination and optional-item indexes, immutable history triggers, completed-content protection and atomic INSERT/UPDATE audit capture. Audit contains actor, operation, timestamp, full before/after snapshots and correction reason. Physical deletion/truncation and audit modification are rejected. No older migration or existing clinical history was rewritten. Audit timestamp uses database CURRENT_TIMESTAMP; clinical timestamps use clinic-local time. There is no audit-history viewing UI in this phase.
 
-Use effective clinic context, deterministic server pagination and existing error conventions. Mutations of saved records require quoted If-Match. Create needs a stable request identifier/uniqueness constraint to reconcile uncertain creation without repeating the write. Final request/response DTOs remain to be implemented and documented.
+Only isolated verification databases were used. No shared/production migration or deployment occurred. Normal application rollout must apply V27 through the existing Flyway process before using this feature.
 
-Validate optional plan-item references against the same clinic and patient, nonremoved parent/item and eligible clinical state. A prior consultation's plan may cover later delivered work; it must not be mistaken for the current performed encounter. Lock linked plan before item to coordinate removal. Preserve a snapshot and never update the planned item implicitly.
+## Frontend behavior
 
-### Frontend integration
+Consultation Detail embeds a compact Performed Procedures section with paginated records and one internal dialog for read/add/edit/review/completion/correction. It reuses existing authentication, effective clinic, catalogue, plan read APIs and modal controls. Patient/consultation/clinic/account changes invalidate pending responses and visible state. Unsaved exits require confirmation.
 
-Add one compact section to `ConsultationDetailScreen.tsx`, using existing ActionButton, feedback, modal, authenticatedRequest and selected-clinic conventions. Keep local form/navigation within that section. Reuse catalogue fetch/search with the existing 1,000-entry bound, but ignore price eligibility. Separate review and explicit completion/error confirmation. Preserve unsaved changes and block blind retries after uncertain mutations; read-only reconciliation must confirm saved state.
+Submission is synchronously guarded. Saved records are reread before mutation; quoted version checks remain authoritative. Response identity/context/status are validated and followed by authoritative reread. Network/malformed outcomes trigger read-only reconciliation, never automatic write retry. Conflicts require renewed review. Successful actions close the dialog and refresh the list in place.
 
-No performed records remains a valid, completable consultation. NOT_REQUIRED/DEFERRED treatment decisions must not hide recording functionality.
+The catalogue uses the existing bounded 1,000-entry loader and shows up to 50 search matches; very large catalogues retain that limitation. Performed time currently uses manual clinic-local date/time entry. No separate clinician reassignment, ad-hoc catalogue creation, draft deletion, billing or plan lifecycle changes are included.
 
-## Policy decision requested
+## Files
 
-Existing terminal-consultation rules do not provide a correction exception. The user has been asked whether a COMPLETED performed procedure may be marked ENTERED_IN_ERROR after the parent consultation is COMPLETED or CANCELLED:
+Backend:
+- src/main/java/com/dentalclinic/performed/PerformedContracts.java
+- src/main/java/com/dentalclinic/performed/PerformedController.java
+- src/main/java/com/dentalclinic/performed/PerformedService.java
+- src/main/java/com/dentalclinic/treatment/service/TreatmentPlanItemService.java
+- src/main/java/com/dentalclinic/treatment/service/TreatmentPlanRemovalService.java
+- src/main/resources/db/migration/V27__performed_procedures.sql
+- src/test/java/com/dentalclinic/consultation/PerformedProcedureDatabaseTest.java
+- docs/STEP-10I-PERFORMED-PROCEDURES.md
 
-1. Allow only a reasoned, versioned, audited correction; retain all original clinical values and never reopen the consultation.
-2. Preserve strict terminal immutability and deny all modifications after closure.
+Frontend:
+- src/features/performed-procedures/performed.ts
+- src/features/performed-procedures/PerformedProcedures.tsx
+- src/features/consultations/ConsultationDetailScreen.tsx
+- tests/performed-procedures.test.ts
 
-No answer has been assumed. This determines backend authorization/lifecycle validation, frontend eligibility and concurrency tests. Ordinary creation, draft editing and procedure completion would remain restricted to active consultations under either choice.
+## Verification
 
-## Required verification after implementation
+- Previous broad backend run: 451 discovered, **327 passed, 124 opt-in skipped, zero failures/errors**. Command excluded OdontogramArchiveDatabaseTest, which needs its separate database configuration; that class is not claimed verified here.
+- Treatment Plan item database/migration regression: **54 passed, zero failures/errors/skips** (52 + 2). Report separately, not as a deduplicated addition to broad-suite totals.
+- Final PerformedProcedureDatabaseTest rerun: **53 passed, zero failures/errors/skips**, including inherited consultation lifecycle tests and two added correction authorization/isolation regressions; supersedes the previous 51-test run.
+- Full frontend suite: **1,494 passed, zero failures/skips** (prior completed run).
+- Resumed focused frontend suite: **28 passed, zero failures/skips**.
+- Resumed TypeScript and Web export: passed. Export output is temporary, not deployed.
+- Backend `verify -DskipTests` packaging: passed using target/10i-package-pom.xml and target/10i-package output. SHA256 comparison confirms the original target/dental-clinic-api-0.0.1-SNAPSHOT.jar was unchanged. Package verification does not claim to rerun tests.
+- Lint: unavailable; package.json has no lint script. No dependency/configuration change was made to introduce one.
+- Final git diff --check: passed in both repositories; new frontend files also checked for whitespace errors.
+- Restricted-runner frontend attempt failed resolving the Windows user profile; the authorized normal-runner checks succeeded.
 
-Isolated PostgreSQL tests: standalone and plan-linked recording, invalid/cross-clinic identities, anatomical scopes, snapshots after catalogue rename, lifecycle transitions, terminal correction policy, append-only audit/rollback, simultaneous edit/complete/error operations, expected-version failures, completion races, duplicate creation reconciliation, downstream removal races, authority enforcement and zero-procedure consultation completion.
+## Manual Web/iPhone/Android checklist
 
-Frontend tests: permission/lifecycle gating, actual saved values, catalogue selection without pricing, optional plan link, validation, confirmation, duplicate prevention, uncertain outcomes, clinic/account switching, unsaved navigation and responsive controls. Run available suites, TypeScript, Web export, diff checks and separate-output backend packaging without replacing the running JAR.
+1. In an active consultation, add a standalone unpriced catalogue procedure; select teeth/area/whole-mouth explicitly, enter clinic-local actual time and notes. Save, reopen and verify saved values.
+2. Link a matching same-patient plan item; verify plan statuses/totals remain unchanged. Confirm unrelated patient/clinic items are unavailable.
+3. Edit a draft; cancel dirty changes and verify the warning. Complete through explicit review; ensure clinical fields become read-only and consultation remains unchanged.
+4. Close the consultation. Confirm no add/edit/ordinary completion is available. With authorized capabilities, enter a completed record in error with a reason; verify original content remains and encounter stays closed.
+5. Repeat with read-only/missing-write permissions. Attempt correction from a second clinic; verify denial and no cross-clinic content.
+6. Open two tabs, edit the same draft and confirm stale save/completion requires reload. Simulate interrupted responses and use Check Latest; verify no repeated mutation.
+7. Switch clinic/account or close the dialog during reads; ensure no stale patient data appears. Verify pagination, mobile keyboard/scrolling, readable wrapping, touch targets, browser Back, Escape and native Back.
 
-## Validation and limitations at this checkpoint
-
-No implementation tests/builds were run because only source inspection and this document were completed. No databases were accessed or migrated. No deployment, invoices, payments, performed records or permission changes were made. Full implementation and its final file/test report remain pending; this is not a completion report.
+Physical-device and interactive browser checks remain manual; automated tests do not establish visual/device verification. Remaining opt-in suites and the excluded archive test are explicitly unverified in this run. No billing, invoice or payment work was started.

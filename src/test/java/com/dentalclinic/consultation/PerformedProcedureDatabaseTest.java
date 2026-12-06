@@ -12,6 +12,23 @@ import static org.junit.jupiter.api.Assertions.*;
 @EnabledIfEnvironmentVariable(named="CONSULTATION_LIFECYCLE_TEST_DATABASE",matches="true")
 class PerformedProcedureDatabaseTest extends ConsultationLifecycleDatabaseTest {
  @Autowired PerformedService performed; @Autowired PerformedController performedController;
+ @Test void closedCorrectionRequiresAllWriteAuthorities(){
+  var r=create();performed.transition(consultation,clinic,r.id(),"\"0\"",false,null);
+  jdbc.update("update consultation set status='COMPLETED' where id=?",consultation);
+  for(String missing:List.of("CONSULTATION_VIEW","CASE_SHEET_VIEW","CONSULTATION_MANAGE","CASE_SHEET_EDIT")){
+   login(java.util.stream.Stream.of("CONSULTATION_VIEW","CASE_SHEET_VIEW","CONSULTATION_MANAGE","CASE_SHEET_EDIT").filter(p->!p.equals(missing)).toArray(String[]::new));
+   assertThrows(org.springframework.security.access.AccessDeniedException.class,()->performedController.error(consultation,r.id(),clinic,"\"1\"",new Correction("Wrong encounter")));
+  }
+  login("CONSULTATION_VIEW","CASE_SHEET_VIEW","CONSULTATION_MANAGE","CASE_SHEET_EDIT");
+  assertEquals("ENTERED_IN_ERROR",performedController.error(consultation,r.id(),clinic,"\"1\"",new Correction("Wrong encounter")).status());
+ }
+ @Test void correctionCannotCrossClinic(){
+  var r=create();performed.transition(consultation,clinic,r.id(),"\"0\"",false,null);
+  UUID other=UUID.randomUUID();jdbc.update("insert into clinic(id,clinic_code,clinic_name) values (?,?,'Other')",other,other.toString());
+  actor=com.dentalclinic.user.entity.AppUser.builder().id(user).clinic(null).build();login();
+  assertEquals(404,assertThrows(EntryException.class,()->performed.transition(consultation,other,r.id(),"\"1\"",true,"Wrong encounter")).status);
+  assertEquals("COMPLETED",performed.get(consultation,clinic,r.id()).status());
+ }
  UUID procedure(){UUID p=UUID.randomUUID();jdbc.update("insert into procedure_master(id,clinic_id,procedure_code,procedure_name) values (?,?,?,'Scaling')",p,clinic,p.toString());return p;}
  Draft draft(){return new Draft(UUID.randomUUID(),procedure(),null,"WHOLE_MOUTH",null,LocalDateTime.now().minusHours(1),"Delivered care");}
  Row create(){return performed.create(consultation,clinic,draft());}
