@@ -101,7 +101,7 @@ public class DoctorService {
                 .emailVerified(false)
                 .build();
 
-        user = appUserRepository.save(user);
+        try { user = appUserRepository.saveAndFlush(user); } catch (org.springframework.dao.DataIntegrityViolationException e) { throw identityConflict(); }
 
         /*
          * 2. Assign DOCTOR role
@@ -168,7 +168,7 @@ public class DoctorService {
                         .updatedBy(currentUser)
                         .build();
 
-        doctor = doctorProfileRepository.save(doctor);
+        try { doctor = doctorProfileRepository.saveAndFlush(doctor); } catch (org.springframework.dao.DataIntegrityViolationException e) { throw new com.dentalclinic.casesheet.service.EntryException(409,"Doctor details conflict with an existing record. Check the details before trying again."); }
 
         return mapToResponse(doctor);
     }

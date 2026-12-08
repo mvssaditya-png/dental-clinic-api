@@ -16,7 +16,7 @@ class ClinicScheduleDatabaseTest extends ConsultationLifecycleDatabaseTest {
  @Autowired tools.jackson.databind.ObjectMapper mapper;
  WeeklyInput sessions(int count){return new WeeklyInput(Arrays.stream(DayOfWeek.values()).map(d->new Day(d,true,java.util.stream.IntStream.range(0,count).mapToObj(i->new Session(LocalTime.of(i*2,0),LocalTime.of(i*2+1,0))).toList())).toList());}
  @Test void httpReadsAndForgedInvalidSchedules()throws Exception{
-  login("CLINIC_SETTINGS_MANAGE");var mvc=org.springframework.test.web.servlet.setup.MockMvcBuilders.webAppContextSetup(web).build();
+  login("ROLE_ADMIN","CLINIC_SETTINGS_VIEW","CLINIC_SETTINGS_MANAGE");var mvc=org.springframework.test.web.servlet.setup.MockMvcBuilders.webAppContextSetup(web).build();
   var base="/api/clinics/"+clinic+"/operating-configuration";
   assertEquals(200,mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get(base+"/weekly")).andReturn().getResponse().getStatus());
   assertEquals(200,mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get(base+"/closures").param("page","0").param("size","20")).andReturn().getResponse().getStatus());
@@ -47,7 +47,7 @@ class ClinicScheduleDatabaseTest extends ConsultationLifecycleDatabaseTest {
  @Test void closureOverlapAndAudit(){var input=closure(false);var first=schedules.write(clinic,null,null,input,true);assertThrows(EntryException.class,()->schedules.write(clinic,null,null,closure(true),true));assertThrows(EntryException.class,()->schedules.write(clinic,null,null,closure(false),true));var adjacent=new ClosureInput(UUID.randomUUID(),input.date(),"Adjacent",false,LocalTime.of(11,0),LocalTime.of(12,0));schedules.write(clinic,null,null,adjacent,true);assertEquals(2,schedules.list(clinic,input.date(),input.date(),0,1).totalPages());schedules.remove(clinic,first.id(),"\"1\"");assertTrue(schedules.getClosure(clinic,first.id()).removed());assertEquals(1,schedules.list(clinic,null,null,0,20).totalElements());assertThrows(Exception.class,()->jdbc.update("delete from clinic_schedule_audit where clinic_id=?",clinic));}
  @Test void closureUpdateAndPastProtection(){var c=schedules.write(clinic,null,null,closure(true),true);var change=new ClosureInput(c.id(),c.date().plusDays(1),"Changed",true,null,null);assertEquals(2,schedules.write(clinic,c.id(),"\"1\"",change,false).version());assertEquals(412,assertThrows(EntryException.class,()->schedules.remove(clinic,c.id(),"\"1\"")).status);assertThrows(EntryException.class,()->schedules.write(clinic,null,null,new ClosureInput(UUID.randomUUID(),LocalDate.now().minusDays(1),"Past",true,null,null),true));}
  @Test void closuresIndependentOfWeeklyDays(){var days=Arrays.stream(DayOfWeek.values()).map(d->new Day(d,false,List.<Session>of())).toList();schedules.save(clinic,"\"0\"",new WeeklyInput(days));var sunday=LocalDate.now().plusWeeks(3).with(java.time.temporal.TemporalAdjusters.nextOrSame(DayOfWeek.SUNDAY));schedules.write(clinic,null,null,new ClosureInput(UUID.randomUUID(),sunday,"Sunday exception",true,null,null),true);schedules.write(clinic,null,null,new ClosureInput(UUID.randomUUID(),sunday.plusDays(1),"Monday exception",true,null,null),true);assertEquals(2,schedules.list(clinic,null,null,0,20).totalElements());assertTrue(schedules.get(clinic).days().stream().noneMatch(Day::open));}
- @Test void permissionsAndIsolation(){login("APPOINTMENT_VIEW");assertFalse(scheduleController.get(clinic).configured());assertThrows(org.springframework.security.access.AccessDeniedException.class,()->scheduleController.save(clinic,"\"0\"",week()));login("CLINIC_SETTINGS_MANAGE");assertTrue(scheduleController.save(clinic,"\"0\"",week()).configured());assertEquals(404,assertThrows(EntryException.class,()->schedules.get(UUID.randomUUID())).status);login();assertThrows(org.springframework.security.access.AccessDeniedException.class,()->scheduleController.get(clinic));}
+ @Test void permissionsAndIsolation(){login("APPOINTMENT_VIEW");assertThrows(org.springframework.security.access.AccessDeniedException.class,()->scheduleController.get(clinic));assertThrows(org.springframework.security.access.AccessDeniedException.class,()->scheduleController.save(clinic,"\"0\"",week()));login("ROLE_ADMIN","CLINIC_SETTINGS_VIEW","CLINIC_SETTINGS_MANAGE");assertTrue(scheduleController.save(clinic,"\"0\"",week()).configured());assertEquals(404,assertThrows(EntryException.class,()->schedules.get(UUID.randomUUID())).status);login();assertThrows(org.springframework.security.access.AccessDeniedException.class,()->scheduleController.get(clinic));}
  @Test void rollbackAndAppointmentsUnchanged(){var before=jdbc.queryForMap("select * from appointment where id=?",appointment);assertThrows(IllegalStateException.class,()->new TransactionTemplate(transactions).executeWithoutResult(tx->{schedules.save(clinic,"\"0\"",week());throw new IllegalStateException();}));assertFalse(schedules.get(clinic).configured());assertEquals(0,jdbc.queryForObject("select count(*) from clinic_schedule_audit where clinic_id=?",Integer.class,clinic));schedules.save(clinic,"\"0\"",week());schedules.write(clinic,null,null,closure(true),true);assertEquals(before,jdbc.queryForMap("select * from appointment where id=?",appointment));}
  @Test void concurrentClosures()throws Exception{race(()->schedules.write(clinic,null,null,closure(true),true),()->schedules.write(clinic,null,null,closure(false),true),409);}
  @Test void holidayOnWorkingSundayAndClinicLocalToday(){
@@ -59,5 +59,52 @@ class ClinicScheduleDatabaseTest extends ConsultationLifecycleDatabaseTest {
   jdbc.update("update clinic set timezone='Pacific/Kiritimati' where id=?",clinic);
   var today=LocalDate.now(ZoneId.of("Pacific/Kiritimati"));
   assertEquals(409,assertThrows(EntryException.class,()->schedules.write(clinic,null,null,new ClosureInput(UUID.randomUUID(),today,"Today",true,null,null),true)).status);
+ }
+
+ @Test void administrativeRoleMatrixAndAllEndpoints() {
+  var record=schedules.write(clinic,null,null,closure(true),true);
+  for(String role:List.of("SUPER_ADMIN","ADMIN","DOCTOR","RECEPTIONIST","ATTENDER")) {
+   // Even incorrectly assigned permissions cannot override the administrative role policy.
+   login("ROLE_"+role,"APPOINTMENT_VIEW","CLINIC_SETTINGS_VIEW","CLINIC_SETTINGS_MANAGE");
+   boolean allowed=role.equals("ADMIN")||role.equals("SUPER_ADMIN");
+   if(allowed) {
+    assertDoesNotThrow(()->scheduleController.get(clinic));
+    assertDoesNotThrow(()->scheduleController.list(clinic,null,null,0,20));
+    assertDoesNotThrow(()->scheduleController.getClosure(clinic,record.id()));
+    assertEquals(404,assertThrows(EntryException.class,()->scheduleController.get(UUID.randomUUID())).status);
+   } else {
+    assertThrows(org.springframework.security.access.AccessDeniedException.class,()->scheduleController.get(clinic));
+    assertThrows(org.springframework.security.access.AccessDeniedException.class,()->scheduleController.list(clinic,null,null,0,20));
+    assertThrows(org.springframework.security.access.AccessDeniedException.class,()->scheduleController.getClosure(clinic,record.id()));
+    assertThrows(org.springframework.security.access.AccessDeniedException.class,()->scheduleController.save(clinic,"\"0\"",week()));
+    assertThrows(org.springframework.security.access.AccessDeniedException.class,()->scheduleController.create(clinic,closure(true)));
+    assertThrows(org.springframework.security.access.AccessDeniedException.class,()->scheduleController.update(clinic,record.id(),"\"1\"",closure(true)));
+    assertThrows(org.springframework.security.access.AccessDeniedException.class,()->scheduleController.remove(clinic,record.id(),"\"1\""));
+   }
+  }
+  login("ROLE_ADMIN","CLINIC_SETTINGS_VIEW");
+  assertDoesNotThrow(()->scheduleController.get(clinic));
+  assertThrows(org.springframework.security.access.AccessDeniedException.class,()->scheduleController.save(clinic,"\"0\"",week()));
+  login("ROLE_ADMIN","CLINIC_SETTINGS_MANAGE");
+  assertThrows(org.springframework.security.access.AccessDeniedException.class,()->scheduleController.get(clinic));
+ }
+ @Test void seededSettingsGrantsAndSchedulingPermissions() {
+  for(String role:List.of("SUPER_ADMIN","ADMIN","DOCTOR","RECEPTIONIST","ATTENDER")) {
+   int count=jdbc.queryForObject("select count(*) from role_permission rp join role r on r.id=rp.role_id join permission p on p.id=rp.permission_id where r.role_code=? and p.permission_code in ('CLINIC_SETTINGS_VIEW','CLINIC_SETTINGS_MANAGE')",Integer.class,role);
+   assertEquals(role.equals("ADMIN")||role.equals("SUPER_ADMIN")?2:0,count);
+   assertEquals(1,jdbc.queryForObject("select count(*) from role_permission rp join role r on r.id=rp.role_id join permission p on p.id=rp.permission_id where r.role_code=? and p.permission_code='APPOINTMENT_VIEW'",Integer.class,role));
+  }
+ }
+
+ @Test void forbiddenHttpReadsAndWrites() throws Exception {
+  var mvc=org.springframework.test.web.servlet.setup.MockMvcBuilders.webAppContextSetup(web).build();
+  var base="/api/clinics/"+clinic+"/operating-configuration";
+  for(String role:List.of("DOCTOR","RECEPTIONIST","ATTENDER")) {
+   login("ROLE_"+role,"APPOINTMENT_VIEW");
+   assertEquals(403,mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get(base+"/weekly")).andReturn().getResponse().getStatus());
+   assertEquals(403,mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get(base+"/closures")).andReturn().getResponse().getStatus());
+   assertEquals(403,mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put(base+"/weekly").contentType("application/json").content(mapper.writeValueAsString(week()))).andReturn().getResponse().getStatus());
+   assertEquals(403,mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post(base+"/closures").contentType("application/json").content(mapper.writeValueAsString(closure(true)))).andReturn().getResponse().getStatus());
+  }
  }
 }
