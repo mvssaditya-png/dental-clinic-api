@@ -21,6 +21,11 @@ import java.util.Map;
 @RequiredArgsConstructor
 public class GlobalExceptionHandler {
 
+    @ExceptionHandler(com.dentalclinic.appointment.availability.AvailabilityException.class)
+    public ResponseEntity<Map<String,Object>> handleAvailability(com.dentalclinic.appointment.availability.AvailabilityException ex) {
+        return ResponseEntity.status(ex.status).body(Map.of("status",ex.status,"code",ex.code,"message",ex.getMessage(),"timestamp",LocalDateTime.now()));
+    }
+
     private final SecurityErrorHandler securityErrorHandler;
 
     @ExceptionHandler(com.dentalclinic.odontogram.service.OdontogramMutationException.class)

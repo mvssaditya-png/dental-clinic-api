@@ -14,6 +14,7 @@ import java.util.UUID;
 @Getter
 @Builder
 public class AppointmentResponse {
+    private Long reservationVersion;
 
     private UUID id;
     private String appointmentNumber;

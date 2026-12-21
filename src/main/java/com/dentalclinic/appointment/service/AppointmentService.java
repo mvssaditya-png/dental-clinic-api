@@ -38,6 +38,8 @@ public class AppointmentService {
     private final com.dentalclinic.clinic.service.TenantClinicResolver tenantClinicResolver;
 
     private final AppointmentRepository appointmentRepository;
+    private final com.dentalclinic.appointment.availability.AppointmentAvailabilityService availability;
+    private final org.springframework.jdbc.core.JdbcTemplate jdbc;
     private final AppointmentStatusHistoryRepository statusHistoryRepository;
 
     private final PatientRepository patientRepository;
@@ -63,6 +65,11 @@ public class AppointmentService {
                 currentUser,
                 request.getClinicId()
         );
+
+        availability.require("APPOINTMENT_CREATE");
+        availability.lockClinic(clinic.getId());
+        availability.lockDoctors(clinic.getId(), request.getDoctorId());
+        availability.validate(clinic.getId(), request.getDoctorId(), request.getAppointmentDate(), request.getStartTime(), request.getEndTime(), null);
 
         /*
          * Validate time.
@@ -182,24 +189,6 @@ public class AppointmentService {
         }
 
         /*
-         * Prevent doctor double-booking.
-         */
-        boolean overlap =
-                appointmentRepository.existsDoctorOverlap(
-                        clinic.getId(),
-                        doctor.getId(),
-                        request.getAppointmentDate(),
-                        request.getStartTime(),
-                        request.getEndTime()
-                );
-
-        if (overlap) {
-            throw new IllegalArgumentException(
-                    "Doctor already has an appointment during this time"
-            );
-        }
-
-        /*
          * Prevent dental chair double-booking.
          *
          * Only checked when a chair was selected.
@@ -303,7 +292,7 @@ public class AppointmentService {
                         .build();
 
         appointment =
-                appointmentRepository.save(
+                appointmentRepository.saveAndFlush(
                         appointment
                 );
 
@@ -333,16 +322,7 @@ public class AppointmentService {
             UUID clinicId
     ) {
 
-        long sequence =
-                appointmentRepository
-                        .findAll()
-                        .stream()
-                        .filter(a ->
-                                a.getClinic()
-                                        .getId()
-                                        .equals(clinicId)
-                        )
-                        .count() + 1;
+        long sequence = jdbc.queryForObject("select count(*) from appointment where clinic_id=?", Long.class, clinicId) + 1;
 
         String appointmentNumber;
 
@@ -395,6 +375,7 @@ public class AppointmentService {
 
         return AppointmentResponse.builder()
                 .id(appointment.getId())
+                .reservationVersion(appointment.getReservationVersion())
                 .appointmentNumber(
                         appointment.getAppointmentNumber()
                 )
@@ -568,6 +549,7 @@ public class AppointmentService {
                         request.getClinicId()
                 );
 
+        availability.lockClinic(clinic.getId());
         Appointment appointment =
                 appointmentRepository
                         .findByIdAndClinicIdWithDetails(
@@ -676,7 +658,7 @@ public class AppointmentService {
         appointment.setUpdatedBy(currentUser);
 
         appointment =
-                appointmentRepository.save(
+                appointmentRepository.saveAndFlush(
                         appointment
                 );
 
@@ -700,6 +682,33 @@ public class AppointmentService {
         statusHistoryRepository.save(history);
 
         return mapToResponse(appointment);
+    }
+
+
+    @Transactional
+    public AppointmentResponse reschedule(UUID id, String match,
+            com.dentalclinic.appointment.availability.AvailabilityContracts.Reschedule request) {
+        availability.require("APPOINTMENT_EDIT");
+        long expected = com.dentalclinic.casesheet.service.CaseSheetEntryService.version(match);
+        if (request == null || request.doctorId() == null) throw new IllegalArgumentException("Doctor is required");
+        UUID c = availability.clinic(request.clinicId());
+        availability.lockClinic(c);
+        availability.exclusion(c,id);
+        Appointment a = appointmentRepository.findByIdAndClinicIdWithDetails(id,c).orElseThrow();
+        availability.lockDoctors(c,a.getDoctor().getId(),request.doctorId());
+        long version=jdbc.queryForObject("select reservation_version from appointment where clinic_id=? and id=?",Long.class,c,id);
+        if(version!=expected)throw new com.dentalclinic.casesheet.service.EntryException(412,"Appointment changed; reload and review");
+        boolean changed=!a.getDoctor().getId().equals(request.doctorId()) || !a.getAppointmentDate().equals(request.appointmentDate())
+                || !a.getStartTime().equals(request.startTime()) || !a.getEndTime().equals(request.endTime());
+        if(!changed)return mapToResponse(a);
+        availability.validate(c,request.doctorId(),request.appointmentDate(),request.startTime(),request.endTime(),id);
+        if(a.getChair()!=null && Boolean.TRUE.equals(jdbc.queryForObject("select exists(select 1 from appointment where clinic_id=? and chair_id=? and appointment_date=? and id<>? and status not in ('CANCELLED','RESCHEDULED','NO_SHOW') and start_time<? and end_time>?)",Boolean.class,c,a.getChair().getId(),request.appointmentDate(),id,request.endTime(),request.startTime())))
+            throw new com.dentalclinic.appointment.availability.AvailabilityException(409,"CHAIR_OVERLAP","Dental chair is already reserved during this interval");
+        a.setDoctor(doctorProfileRepository.findByIdAndClinicId(request.doctorId(),c).orElseThrow());
+        a.setAppointmentDate(request.appointmentDate());a.setStartTime(request.startTime());a.setEndTime(request.endTime());
+        a.setUpdatedBy(SecurityUtils.getCurrentUser());
+        appointmentRepository.saveAndFlush(a);
+        return mapToResponse(a);
     }
 
     private void validateStatusTransition(

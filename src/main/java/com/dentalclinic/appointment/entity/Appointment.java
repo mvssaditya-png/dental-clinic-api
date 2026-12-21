@@ -36,6 +36,10 @@ import java.util.UUID;
 @AllArgsConstructor
 public class Appointment {
 
+    @Column(name="reservation_version", insertable=false, updatable=false)
+    @org.hibernate.annotations.Generated(event={org.hibernate.generator.EventType.INSERT, org.hibernate.generator.EventType.UPDATE})
+    private Long reservationVersion;
+
     @Id
     @GeneratedValue(strategy = GenerationType.UUID)
     private UUID id;
